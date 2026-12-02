@@ -29,6 +29,61 @@ DarwinMemoryUsable (UINT32 Type)
   return (Type == EfiConventionalMemory) || (Type == EfiLoaderCode) || (Type == EfiLoaderData);
 }
 
+typedef struct {
+  UINT64  Base;
+  UINT64  Size;
+} DARWIN_PHYS_RANGE;
+
+// Memory types that the UEFI specification returns to the OS after ExitBootServices: conventional, loader, and
+// boot services code/data. Runtime services, reserved, ACPI and MMIO types are never included.
+STATIC
+BOOLEAN
+DarwinMemoryOutsideReleasable (UINT32 Type)
+{
+  return DarwinMemoryUsable (Type) || (Type == EfiBootServicesCode) || (Type == EfiBootServicesData);
+}
+
+#ifndef EFI_MEMORY_RUNTIME
+#define EFI_MEMORY_RUNTIME  0x8000000000000000ULL
+#endif
+
+STATIC
+BOOLEAN
+DarwinOutsideDescriptorRange (CONST EFI_MEMORY_DESCRIPTOR *Descriptor, BOOLEAN IncludeBootServices, UINT64 *Start, UINT64 *End)
+{
+  if ((IncludeBootServices ? !DarwinMemoryOutsideReleasable (Descriptor->Type) : (Descriptor->Type != EfiConventionalMemory)) ||
+      ((Descriptor->Attribute & EFI_MEMORY_RUNTIME) != 0) ||
+      (Descriptor->NumberOfPages == 0) ||
+      (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) {
+    return FALSE;
+  }
+  *Start = Descriptor->PhysicalStart;
+  *End = Descriptor->PhysicalStart + Descriptor->NumberOfPages * EFI_PAGE_SIZE;
+  return TRUE;
+}
+
+STATIC
+UINT64
+DarwinOutsideRunEnd (CONST VOID *Map, UINTN Size, UINTN Stride, BOOLEAN IncludeBootServices, UINT64 Address, UINT64 Limit)
+{
+  UINTN    Offset;
+  UINT64   Start;
+  UINT64   End;
+  BOOLEAN  Extended;
+
+  do {
+    Extended = FALSE;
+    for (Offset = 0; (Offset + Stride <= Size) && (Address < Limit); Offset += Stride) {
+      if (DarwinOutsideDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), IncludeBootServices, &Start, &End) &&
+          (Start <= Address) && (Address < End)) {
+        Address = End;
+        Extended = TRUE;
+      }
+    }
+  } while (Extended && (Address < Limit));
+  return (Address < Limit) ? Address : Limit;
+}
+
 // The byte range of a descriptor that counts: usable memory, or free memory only. FALSE for every other
 // descriptor and for one whose size leaves the address space.
 STATIC
@@ -232,17 +287,20 @@ DarwinWindowExclusions (
 // Returns the number of ranges and their bytes.
 STATIC
 UINTN
-DarwinOutsideRanges (
-  CONST VOID  *Map,
-  UINTN       MapSize,
-  UINTN       Stride,
-  UINT64      Base,
-  UINT64      Size,
-  UINT64      Align,
-  UINT64      Minimum,
-  UINT8       *Table,
-  UINTN       Capacity,
-  UINT64      *Bytes
+DarwinOutsideRangesEx (
+  CONST VOID               *Map,
+  UINTN                    MapSize,
+  UINTN                    Stride,
+  UINT64                   Base,
+  UINT64                   Size,
+  UINT64                   Align,
+  UINT64                   Minimum,
+  BOOLEAN                  IncludeBootServices,
+  CONST DARWIN_PHYS_RANGE  *Exclude,
+  UINTN                    ExcludeCount,
+  UINT8                    *Table,
+  UINTN                    Capacity,
+  UINT64                   *Bytes
   )
 {
   UINTN   Offset;
@@ -266,7 +324,7 @@ DarwinOutsideRanges (
     Found = FALSE;
     Next = MAX_UINT64;
     for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
-      if (DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), TRUE, &Start, &End) &&
+      if (DarwinOutsideDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), IncludeBootServices, &Start, &End) &&
           (End > Cursor)) {
         if (Start < Cursor) { Start = Cursor; }
         if (Start < Next) { Next = Start; Found = TRUE; }
@@ -274,26 +332,65 @@ DarwinOutsideRanges (
     }
     if (!Found) { break; }
     Start = Next;
-    End = DarwinRunEnd (Map, MapSize, Stride, TRUE, Start, MAX_UINT64);
+    End = DarwinOutsideRunEnd (Map, MapSize, Stride, IncludeBootServices, Start, MAX_UINT64);
     if (End <= Start) { break; }
     // The parts of the run below and above the window.
     From[0] = Start; To[0] = (End < Base) ? End : Base;
     From[1] = (Start > Limit) ? Start : Limit; To[1] = End;
     for (Piece = 0; Piece < 2; Piece++) {
+      UINT64  SegStart[16];
+      UINT64  SegEnd[16];
+      UINTN   SegCount;
+      UINTN   ExIdx;
+      UINTN   SIdx;
+
       if (From[Piece] >= To[Piece]) { continue; }
-      From[Piece] = (From[Piece] + Align - 1) & ~(Align - 1);
-      To[Piece] &= ~(Align - 1);
-      if ((From[Piece] >= To[Piece]) || (To[Piece] - From[Piece] < Minimum)) { continue; }
-      if (Count < Capacity) {
-        DarwinRangeSet (Table, Count++, From[Piece], To[Piece] - From[Piece]);
-        continue;
+      SegStart[0] = From[Piece];
+      SegEnd[0] = To[Piece];
+      SegCount = 1;
+      for (ExIdx = 0; (Exclude != NULL) && (ExIdx < ExcludeCount); ExIdx++) {
+        UINT64  ExBase = Exclude[ExIdx].Base;
+        UINT64  ExSize = Exclude[ExIdx].Size;
+        UINT64  ExEnd;
+        UINT64  NextStart[16];
+        UINT64  NextEnd[16];
+        UINTN   NextCount = 0;
+
+        if (ExSize == 0) { continue; }
+        ExEnd = (ExSize <= MAX_UINT64 - ExBase) ? (ExBase + ExSize) : MAX_UINT64;
+        ExBase &= ~(UINT64)(EFI_PAGE_SIZE - 1);
+        ExEnd = (ExEnd <= MAX_UINT64 - (EFI_PAGE_SIZE - 1)) ? ((ExEnd + EFI_PAGE_SIZE - 1) & ~(UINT64)(EFI_PAGE_SIZE - 1)) : MAX_UINT64;
+        for (SIdx = 0; SIdx < SegCount; SIdx++) {
+          UINT64  A = SegStart[SIdx];
+          UINT64  B = SegEnd[SIdx];
+          if ((ExEnd <= A) || (ExBase >= B)) {
+            if (NextCount < 16) { NextStart[NextCount] = A; NextEnd[NextCount] = B; NextCount++; }
+          } else {
+            if ((A < ExBase) && (NextCount < 16)) { NextStart[NextCount] = A; NextEnd[NextCount] = ExBase; NextCount++; }
+            if ((ExEnd < B) && (NextCount < 16)) { NextStart[NextCount] = ExEnd; NextEnd[NextCount] = B; NextCount++; }
+          }
+        }
+        SegCount = NextCount;
+        for (SIdx = 0; SIdx < SegCount; SIdx++) { SegStart[SIdx] = NextStart[SIdx]; SegEnd[SIdx] = NextEnd[SIdx]; }
       }
-      Least = 0;
-      for (Index = 1; Index < Capacity; Index++) {
-        if (DarwinRangeSize (Table, Index) < DarwinRangeSize (Table, Least)) { Least = Index; }
-      }
-      if (To[Piece] - From[Piece] > DarwinRangeSize (Table, Least)) {
-        DarwinRangeSet (Table, Least, From[Piece], To[Piece] - From[Piece]);
+      for (SIdx = 0; SIdx < SegCount; SIdx++) {
+        UINT64  A;
+        UINT64  B;
+        if (SegStart[SIdx] > MAX_UINT64 - (Align - 1)) { continue; }
+        A = (SegStart[SIdx] + Align - 1) & ~(Align - 1);
+        B = SegEnd[SIdx] & ~(Align - 1);
+        if ((A >= B) || (B - A < Minimum)) { continue; }
+        if (Count < Capacity) {
+          DarwinRangeSet (Table, Count++, A, B - A);
+          continue;
+        }
+        Least = 0;
+        for (Index = 1; Index < Capacity; Index++) {
+          if (DarwinRangeSize (Table, Index) < DarwinRangeSize (Table, Least)) { Least = Index; }
+        }
+        if (B - A > DarwinRangeSize (Table, Least)) {
+          DarwinRangeSet (Table, Least, A, B - A);
+        }
       }
     }
   }
@@ -312,4 +409,90 @@ DarwinOutsideRanges (
   return Count;
 }
 
+STATIC inline
+UINTN
+DarwinOutsideRanges (
+  CONST VOID  *Map,
+  UINTN       MapSize,
+  UINTN       Stride,
+  UINT64      Base,
+  UINT64      Size,
+  UINT64      Align,
+  UINT64      Minimum,
+  UINT8       *Table,
+  UINTN       Capacity,
+  UINT64      *Bytes
+  )
+{
+  return DarwinOutsideRangesEx (Map, MapSize, Stride, Base, Size, Align, Minimum, FALSE, NULL, 0, Table, Capacity, Bytes);
+}
+
+
+// Dynamic window sizing for high DRAM banks (>= 4 GiB) when the kernel supports excluded ranges.
+// Scans usable descriptors (conventional + loader memory) at or above 4 GiB, aligns the bounding
+// span outward to Block (2 MiB), clamps to MaxWindow (16 GiB), and returns the resulting size
+// when the high bank holds at least 1 GiB of usable memory; otherwise returns FallbackSize.
+STATIC
+UINT64
+DarwinDynamicHighWindowSize (
+  CONST VOID  *Map,
+  UINTN       MapSize,
+  UINTN       Stride,
+  UINT64      Block,
+  UINT64      MinWindow,
+  UINT64      MaxWindow,
+  UINT64      FallbackSize,
+  UINT64      *OutMinStart,
+  UINT64      *OutMaxEnd,
+  UINT64      *OutUsable
+  )
+{
+  UINTN    Offset;
+  UINT64   Start;
+  UINT64   End;
+  UINT64   MinStart;
+  UINT64   MaxEnd;
+  UINT64   Usable;
+  UINT64   AlignedStart;
+  UINT64   AlignedEnd;
+  UINT64   Span;
+  BOOLEAN  Found;
+
+  MinStart = MAX_UINT64;
+  MaxEnd = 0;
+  Usable = 0;
+  Found = FALSE;
+  if ((Block == 0) || ((Block & (Block - 1)) != 0)) {
+    if (OutMinStart != NULL) { *OutMinStart = 0; }
+    if (OutMaxEnd != NULL) { *OutMaxEnd = 0; }
+    if (OutUsable != NULL) { *OutUsable = 0; }
+    return FallbackSize;
+  }
+  for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
+    if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), FALSE, &Start, &End)) {
+      continue;
+    }
+    if (End <= 0x100000000ULL) { continue; }
+    if (Start < 0x100000000ULL) { Start = 0x100000000ULL; }
+    if (Start < MinStart) { MinStart = Start; }
+    if (End > MaxEnd) { MaxEnd = End; }
+    Usable += End - Start;
+    Found = TRUE;
+  }
+  if (OutMinStart != NULL) { *OutMinStart = Found ? MinStart : 0; }
+  if (OutMaxEnd != NULL) { *OutMaxEnd = Found ? MaxEnd : 0; }
+  if (OutUsable != NULL) { *OutUsable = Usable; }
+  if (!Found || (Usable < 0x40000000ULL) || (MaxEnd <= MinStart)) {
+    return FallbackSize;
+  }
+  AlignedStart = MinStart & ~(Block - 1);
+  if (MaxEnd > MAX_UINT64 - (Block - 1)) { return FallbackSize; }
+  AlignedEnd = (MaxEnd + Block - 1) & ~(Block - 1);
+  Span = AlignedEnd - AlignedStart;
+  if (Span > MaxWindow) { Span = MaxWindow & ~(Block - 1); }
+  if ((Span < MinWindow) || ((Span & (Block - 1)) != 0)) {
+    return FallbackSize;
+  }
+  return Span;
+}
 #endif
