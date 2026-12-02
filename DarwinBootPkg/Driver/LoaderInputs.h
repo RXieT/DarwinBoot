@@ -1013,14 +1013,21 @@ DarwinFdtUnusedPil (CONST UINT8 *Fdt, DARWIN_PHYS_RANGE *Ranges, UINTN MaxRanges
         NodeKind = 0;
         NodeDisabled = FALSE;
         NodeRegCount = 0;
-        NodeIsMpss = DarwinNodeNameMatch (Struct + Name, NLen, "mpss_region");
+        NodeIsMpss = DarwinNodeNameMatch (Struct + Name, NLen, "mpss_region") ||
+                     DarwinNodeNameMatch (Struct + Name, NLen, "mpss-region");
         if (DarwinNodeNameMatch (Struct + Name, NLen, "camera_region") ||
+            DarwinNodeNameMatch (Struct + Name, NLen, "camera-region") ||
             DarwinNodeNameMatch (Struct + Name, NLen, "cvp_region") ||
+            DarwinNodeNameMatch (Struct + Name, NLen, "cvp-region") ||
             DarwinNodeNameMatch (Struct + Name, NLen, "cdsp_region") ||
-            DarwinNodeNameMatch (Struct + Name, NLen, "q6_cdsp_dtb_region")) {
+            DarwinNodeNameMatch (Struct + Name, NLen, "cdsp-region") ||
+            DarwinNodeNameMatch (Struct + Name, NLen, "q6_cdsp_dtb_region") ||
+            DarwinNodeNameMatch (Struct + Name, NLen, "q6-cdsp-dtb-region")) {
           NodeKind = 1;
         } else if (DarwinNodeNameMatch (Struct + Name, NLen, "mpss_dsm_region") ||
-                   DarwinNodeNameMatch (Struct + Name, NLen, "q6_mpss_dtb_region")) {
+                   DarwinNodeNameMatch (Struct + Name, NLen, "mpss-dsm-region") ||
+                   DarwinNodeNameMatch (Struct + Name, NLen, "q6_mpss_dtb_region") ||
+                   DarwinNodeNameMatch (Struct + Name, NLen, "q6-mpss-dtb-region")) {
           NodeKind = 2;
         }
       }

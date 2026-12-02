@@ -1317,7 +1317,7 @@ Boot (
       UINT64  DEnd;
       if ((Desc->NumberOfPages == 0) || (Desc->NumberOfPages > (MAX_UINT64 - DStart) / EFI_PAGE_SIZE)) { continue; }
       DEnd = DStart + Desc->NumberOfPages * EFI_PAGE_SIZE;
-      if ((DEnd > 0xC2000000ULL) && (DStart < 0xC7000000ULL) && !DarwinMemoryOutsideReleasable (Desc->Type)) {
+      if ((DEnd > 0xB0000000ULL) && (DStart < 0xD0000000ULL) && !DarwinMemoryOutsideReleasable (Desc->Type)) {
         Print (L"DARWINBOOT: dxe-hole 0x%lx + 0x%lx type=%u\n", DStart, DEnd - DStart, Desc->Type);
       }
     }
