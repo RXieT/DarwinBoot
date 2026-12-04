@@ -101,6 +101,7 @@ UINT64 reserve(UINT64 window) { return DARWIN_WINDOW_RESERVE(window); }
 size_t outside(const void *map, size_t size, size_t stride, UINT8 *table, UINT64 *bytes) {  /* tested in test-memory-outside.py */
   return DarwinOutsideRanges(map, size, stride, 0, 0, 0x10000, 0x100000, table, 0, bytes);
 }
+UINT64 unused_dyn(const void *m, size_t s, size_t t) { return DarwinDynamicHighWindowSize(m, s, t, 0x200000ULL, 0x10000000ULL, 0x400000000ULL, 0, NULL, NULL, NULL); }
 ''')
     library = work / 'window.dylib'
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all',
